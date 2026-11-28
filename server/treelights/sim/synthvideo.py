@@ -13,6 +13,7 @@ import numpy as np
 
 from ..capture.video import Timeline
 from .scene import Scene, View
+from .walksim import SIM_X264
 
 
 def write_video(path: str, scene: Scene, view: View, tl: Timeline, lead_s: float = 2.0, tail_s: float = 1.0,
@@ -25,8 +26,7 @@ def write_video(path: str, scene: Scene, view: View, tl: Timeline, lead_s: float
         st.width, st.height = scene.width, scene.height
         st.pix_fmt = "yuv420p"
         st.time_base = Fraction(1, 90000)
-        # One thread: deterministic output (see sim/walksim.py).
-        st.options = {"crf": "18", "preset": "veryfast", "threads": "1"} if codec == "libx264" else {}
+        st.options = dict(SIM_X264) if codec == "libx264" else {}  # deterministic (see sim/walksim.py)
         t = 0.0
         last_pts = -1
         frames = 0

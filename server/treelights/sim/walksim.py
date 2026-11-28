@@ -186,6 +186,14 @@ class Walker:
         return R_to_quat(R_world_dev if c.quat_inverse else R_world_dev.T)
 
 
+# x264 options for simulated recordings. With its macroblock-tree rate control (mbtree), the
+# same frames encoded to different bytes from one encode to the next, depending on what the
+# process had encoded before (it seems to read memory it hasn't set). A test's recording, and
+# with it the test's result, then changed with the tests run before it. Without mbtree the
+# same frames always give the same bytes (tests/test_sim_determinism.py).
+SIM_X264 = {"crf": "18", "preset": "veryfast", "x264-params": "mbtree=0"}
+
+
 def simulate(tree: SynthTree, cfg: WalkConfig, faults: Faults, out_video: str | None, width: int = 960, height: int = 540,
              f_px: float | None = None) -> WalkCapture:
     from ..reconstruction.camera import Intrinsics
@@ -218,10 +226,7 @@ def simulate(tree: SynthTree, cfg: WalkConfig, faults: Faults, out_video: str | 
         stream.width, stream.height = width, height
         stream.pix_fmt = "yuv420p"
         stream.time_base = Fraction(1, 90000)
-# One encoder thread: libx264's multi-threaded output depended on what the process had
-        # encoded before (another simulated walk), so a test's recording, and with it its
-        # result, changed with the tests run before it.
-        stream.options = {"crf": "18", "preset": "veryfast", "threads": "1"}
+        stream.options = dict(SIM_X264)
     last_pts = -1
     for t in times:
         k = int(np.floor((t - cfg.latency_s) / T_SLOT))
