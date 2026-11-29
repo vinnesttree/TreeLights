@@ -2,11 +2,11 @@
 the process encoded before.
 
 With x264's mbtree, a simulated walk's recording came out different depending on what the
-process had encoded before, and with it the result of test_walk_uneven (it failed alone and
-passed after test_walk_offline, or the other way round). That variation depends on memory
-contents and comes and goes; this test doesn't reproduce it reliably and is a guard for the
-setting, not proof of the fix. The proof was the walk itself: with mbtree=0 its recording was
-byte-identical alone and after test_walk_offline."""
+process had encoded before, and with it the results of walk tests (an uneven-walk test failed
+alone and passed after test_walk_offline, or the other way round). That variation depends on
+memory contents and comes and goes; this test doesn't reproduce it reliably and is a guard for
+the setting, not proof of the fix. The proof was the walk itself: with mbtree=0 its recording
+was byte-identical alone and after test_walk_offline."""
 
 import hashlib
 import io

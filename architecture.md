@@ -1189,6 +1189,8 @@ The end-to-end test runs the real server against a virtual phone walking in real
 
 "Uneven" walks vary the distance to the tree between 140 and 264 cm, follow an oval path centred 20% of its radius off the tree's axis, and raise and lower the phone by ±25% of the tree's height. On them the tree's axis came out within 0.8–1.6 cm (3–5% of the tree's radius), and "up" within 0.45°. On centred circular walks it's within 0.3 cm.
 
+The uneven walks are no longer in the test suite. Once simulated recordings were made deterministic (x264 without mbtree, `sim/walksim.py`), the uneven walk with every fault failed every time: one LED, seen in only 4 nearby keyframes, came out 4.4 cm off (the limit was 5% of the tree's height, 3.7 cm). Before, the recording varied between runs and the same check gave 0.3 to 6.6 cm.
+
 - **"Wrong identities"** counts detections given an LED whose true image position is more than 45 px away. Light an LED scatters onto branches nearby is counted separately and correctly carries that LED's identity. Most of the remaining "wrong" detections are that same scattered light, landing further away.
 - **The decoding thresholds** were chosen on tree 1's walks. Tree 2, the test suite's walks (a third tree, both configurations, offline and end to end) were not used to choose them.
 - **Live frames alone** give nearly the same map. Still, the recording is the main source: full frame rate and resolution, and fewer blurred frames. The phone retries an interrupted upload before falling back.
