@@ -1107,8 +1107,12 @@ server/treelights/
                      synthetic videos, simulated rig
   camcal.py          optional ChArUco camera calibration
   native.py          loads the native kernels (below), if installed
-server/native/       Rust (PyO3) kernels: bundle adjustment, LED hypotheses, point refinement,
-                     walk tracking. Each has a Python fallback; TREELIGHTS_NATIVE=0 uses it.
+  pyodide/           treelights_native.py: the kernels' Python API over their wasm build
+server/native/       Rust kernels: bundle adjustment, LED hypotheses, point refinement, gap
+                     filling, walk tracking. Each has a Python fallback; TREELIGHTS_NATIVE=0
+                     uses it. Plain Rust cores with two front ends: the PyO3 module (default,
+                     maturin) and a C ABI for wasm32 (build_wasm.sh -> wasm/, for Pyodide;
+                     see native/WASM.md)
 server/tests/        unit, simulator and end-to-end tests
 server/tools/        offline reports and ablations for walks
 web/                 Vite + TypeScript + three.js; one module per page in web/src/pages/

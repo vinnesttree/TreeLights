@@ -42,26 +42,32 @@ def _first(*paths) -> Path | None:
     return None
 
 
+def _setting(var: str, *defaults) -> Path | None:
+    """The path in $var if set (None if it doesn't exist), else the first default that exists."""
+    v = os.environ.get(var)
+    return _first(v) if v else _first(*defaults)
+
+
 def _node() -> Path | None:
-    return _first(os.environ.get("TREELIGHTS_NODE"), shutil.which("node"), "/opt/node22/bin/node")
+    return _setting("TREELIGHTS_NODE", shutil.which("node"), "/opt/node22/bin/node")
 
 
 def _pyodide_module() -> Path | None:
-    base = _first(os.environ.get("TREELIGHTS_PYODIDE_NODE_MODULES"), _SCRATCH / "node_modules")
+    base = _setting("TREELIGHTS_PYODIDE_NODE_MODULES", _SCRATCH / "node_modules")
     if base is None:
         return None
     return _first(base / "pyodide" / "pyodide.mjs", base / "node_modules" / "pyodide" / "pyodide.mjs")
 
 
 def _pyodide_dir() -> Path | None:
-    d = _first(os.environ.get("TREELIGHTS_PYODIDE_DIR"), _SCRATCH / "full")
+    d = _setting("TREELIGHTS_PYODIDE_DIR", _SCRATCH / "full")
     if d is None or not (d / "pyodide.asm.wasm").exists() or not list(d.glob("scipy-*.whl")):
         return None
     return d
 
 
 def _wasm() -> Path | None:
-    return _first(os.environ.get("TREELIGHTS_WASM"), SERVER / "native" / "wasm" / "treelights_native.wasm")
+    return _setting("TREELIGHTS_WASM", SERVER / "native" / "wasm" / "treelights_native.wasm")
 
 
 NODE, PYODIDE_MJS, PYODIDE_DIR, WASM = _node(), _pyodide_module(), _pyodide_dir(), _wasm()
@@ -147,7 +153,7 @@ with open("/work/out.pkl", "wb") as f:
 
 def _track_frames():
     """test_native_track's noisy constellation (shorter) and its gyro case."""
-    from test_native_track import _blobs  # noqa: PLC0415
+    from test_native_track import _blobs
 
     rng = np.random.default_rng(11)
     base = rng.uniform([50, 50], [910, 490], (120, 2))
@@ -179,10 +185,10 @@ def _track_frames():
 
 def _ba_residual_args(fix_f0: bool):
     """The problem of test_native_ba's gradient test, as bundle_adjust lays it out."""
-    from test_native_ba import scene  # noqa: PLC0415
+    from test_native_ba import scene
 
-    from treelights.reconstruction import sfm  # noqa: PLC0415
-    from treelights.reconstruction.camera import to_rvec  # noqa: PLC0415
+    from treelights.reconstruction import sfm
+    from treelights.reconstruction.camera import to_rvec
 
     segs, cams = scene(1, n_cams=5, n_pts=30)
     sids = list(cams.poses)
@@ -209,10 +215,10 @@ def _walk(tmp: Path):
         n = int(os.environ.get("TREELIGHTS_WASM_WALK_N", "120"))
         with open(path, "rb") as f:
             return pickle.load(f), n, 180 * (n / 600) ** 0.5
-    from treelights.sim.scene import Faults  # noqa: PLC0415
-    from treelights.sim.tree import make_tree  # noqa: PLC0415
-    from treelights.sim.walksim import WalkConfig, decode_video_frames, simulate  # noqa: PLC0415
-    from treelights.walk.process import analyze, frames_from_images  # noqa: PLC0415
+    from treelights.sim.scene import Faults
+    from treelights.sim.tree import make_tree
+    from treelights.sim.walksim import WalkConfig, decode_video_frames, simulate
+    from treelights.walk.process import analyze, frames_from_images
 
     n = 60
     k = (n / 600) ** 0.5
@@ -224,12 +230,12 @@ def _walk(tmp: Path):
 
 
 def _cases(tmp: Path) -> dict:
-    from test_native_ba import scene as ba_scene  # noqa: PLC0415
-    from test_native_fill import _gap  # noqa: PLC0415
-    from test_native_hyp import scene as hyp_scene  # noqa: PLC0415
+    from test_native_ba import scene as ba_scene
+    from test_native_fill import _gap
+    from test_native_hyp import scene as hyp_scene
 
-    from treelights.reconstruction import fill as F  # noqa: PLC0415
-    from treelights.reconstruction.chain import Bounds  # noqa: PLC0415
+    from treelights.reconstruction import fill as F
+    from treelights.reconstruction.chain import Bounds
 
     cases: dict = {}
     for seed, fix_f0, nfev in ((5, False, 25), (4, True, 10)):
@@ -275,7 +281,7 @@ def runs(tmp_path_factory):
     (tmp / "runner.mjs").write_text(RUNNER)
     (tmp / "run.py").write_text(f"RUN_CASES = {RUN_CASES!r}\n" + textwrap.dedent(IN_PYODIDE))
     p = subprocess.run([str(NODE), str(tmp / "runner.mjs"), str(PYODIDE_MJS), str(PYODIDE_DIR) + "/", str(SERVER),
-                        str(WASM), str(tmp), str(tmp / "run.py")], capture_output=True, text=True, timeout=1200)
+                        str(WASM), str(tmp), str(tmp / "run.py")], capture_output=True, text=True, timeout=1200, check=False)
     assert p.returncode == 0, (p.stdout[-3000:], p.stderr[-3000:])
     with open(tmp / "out.pkl", "rb") as f:
         out = pickle.load(f)
@@ -295,7 +301,7 @@ def test_every_kernel_ran_in_wasm(runs):
 
 
 def test_bundle_adjust(runs):
-    cases, ref, res, _calls, _v = runs
+    _cases, ref, res, _calls, _v = runs
     for name in ("ba5", "ba4"):
         a, b = ref[name][0], res[name][0]
         if REF_NATIVE:  # the same solver: the same minimum, up to libm's last bits
@@ -323,7 +329,7 @@ def test_ba_residuals(runs):
 
 
 def test_solve_gap(runs):
-    from test_native_fill import _cost  # noqa: PLC0415
+    from test_native_fill import _cost
 
     cases, ref, res, _calls, _v = runs
     for name in ("gap5", "gap30", "gap40", "gap_open"):

@@ -13,7 +13,7 @@ server/native/build_wasm.sh                # -> server/native/wasm/treelights_na
 
 That is `cargo build --release --target wasm32-unknown-unknown --no-default-features
 --features wasm` (opt-level 3, fat LTO, one codegen unit, symbols stripped, panic = abort),
-then `wasm-opt -O3` if binaryen is installed. Cargo features:
+copied to `wasm/`. Cargo features:
 
 | feature | default | what |
 |---|---|---|
