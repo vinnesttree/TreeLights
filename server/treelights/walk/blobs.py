@@ -24,12 +24,14 @@ X, Y, FLUX, PEAK, SHARP, SAT = range(6)
 
 
 def channel(img_rgb: np.ndarray) -> np.ndarray:
-    """The pattern is green; the green channel carries most of its light."""
-    return img_rgb[..., 1].astype(np.float32)
+    """The pattern is green; the green channel carries most of its light. A 2-D array is
+    taken to be the green channel already (the phone page sends only that)."""
+    return (img_rgb if img_rgb.ndim == 2 else img_rgb[..., 1]).astype(np.float32)
 
 
 def detect_blobs(img_rgb: np.ndarray) -> np.ndarray:
-    """(k, 6) float32: x, y, flux, peak, sharpness, saturated."""
+    """(k, 6) float32: x, y, flux, peak, sharpness, saturated. `img_rgb`: an RGB image,
+    or its green channel alone (2-D), with the same result."""
     g = channel(img_rgb)
     D = g - cv2.GaussianBlur(g, (0, 0), BG_SIGMA)
     Db = cv2.GaussianBlur(D, (0, 0), 1.0)
