@@ -9,12 +9,9 @@
 //! finite-difference solve, to the solvers' tolerances.
 
 use nalgebra::{Matrix3, Vector3};
-use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
 
 use crate::hyp::block_thomas;
+use crate::Nd;
 
 const MAX_ITERS: usize = 5000;
 
@@ -171,93 +168,115 @@ impl Gap {
     }
 }
 
-fn vec3(a: &numpy::ndarray::ArrayView1<f64>) -> PyResult<Vector3<f64>> {
+fn vec3(a: &[f64]) -> Result<Vector3<f64>, String> {
     if a.len() != 3 {
-        return Err(PyValueError::new_err("expected a 3-vector"));
+        return Err("expected a 3-vector".into());
     }
     Ok(Vector3::new(a[0], a[1], a[2]))
 }
 
-fn rows3(a: &numpy::ndarray::ArrayView2<f64>, what: &str) -> PyResult<Vec<Vector3<f64>>> {
-    if a.shape()[1] != 3 {
-        return Err(PyValueError::new_err(format!("{what} must be (k,3)")));
-    }
-    Ok((0..a.shape()[0])
-        .map(|k| Vector3::new(a[[k, 0]], a[[k, 1]], a[[k, 2]]))
+fn rows3(a: &Nd<f64>, what: &str) -> Result<Vec<Vector3<f64>>, String> {
+    let n = a.rows(3, what)?;
+    let d = a.data;
+    Ok((0..n)
+        .map(|k| Vector3::new(d[3 * k], d[3 * k + 1], d[3 * k + 2]))
         .collect())
 }
 
 /// fill.solve_gap: a (3,), b (3,) or None, links (m+1 with b, m without), path (m,3), the
 /// start x0 (m,3), single-view rays (point index, origin (r,3), unit direction (r,3)), and the
-/// scale. Returns the placed points (m,3).
-#[pyfunction]
-#[pyo3(signature = (a, b, links, path, x0, ray_k, ray_c, ray_d, scale_ref))]
+/// scale. Returns the placed points (m,3), flattened.
 #[allow(clippy::too_many_arguments)]
-fn solve_gap<'py>(
-    py: Python<'py>,
-    a: PyReadonlyArray1<f64>,
-    b: Option<PyReadonlyArray1<f64>>,
-    links: PyReadonlyArray1<f64>,
-    path: PyReadonlyArray2<f64>,
-    x0: PyReadonlyArray2<f64>,
-    ray_k: PyReadonlyArray1<i64>,
-    ray_c: PyReadonlyArray2<f64>,
-    ray_d: PyReadonlyArray2<f64>,
+pub fn solve_gap(
+    a: &[f64],
+    b: Option<&[f64]>,
+    links: &[f64],
+    path: Nd<f64>,
+    x0: Nd<f64>,
+    ray_k: &[i64],
+    ray_c: Nd<f64>,
+    ray_d: Nd<f64>,
     scale_ref: f64,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let path = rows3(&path.as_array(), "path")?;
-    let x0 = rows3(&x0.as_array(), "x0")?;
+) -> Result<Vec<f64>, String> {
+    let path = rows3(&path, "path")?;
+    let x0 = rows3(&x0, "x0")?;
     let m = path.len();
     if x0.len() != m {
-        return Err(PyValueError::new_err(
-            "x0 and path must have the same length",
-        ));
+        return Err("x0 and path must have the same length".into());
     }
     let b = match b {
-        Some(v) => Some(vec3(&v.as_array())?),
+        Some(v) => Some(vec3(v)?),
         None => None,
     };
-    let links: Vec<f64> = links.as_array().to_vec();
     if links.len() != m + usize::from(b.is_some()) {
-        return Err(PyValueError::new_err(
-            "links must have one entry per link of the chain",
-        ));
+        return Err("links must have one entry per link of the chain".into());
     }
-    let (rk, rc, rd) = (
-        ray_k.as_array(),
-        rows3(&ray_c.as_array(), "ray_c")?,
-        rows3(&ray_d.as_array(), "ray_d")?,
-    );
-    if rc.len() != rk.len() || rd.len() != rk.len() {
-        return Err(PyValueError::new_err(
-            "ray arrays must have the same length",
-        ));
+    let (rc, rd) = (rows3(&ray_c, "ray_c")?, rows3(&ray_d, "ray_d")?);
+    if rc.len() != ray_k.len() || rd.len() != ray_k.len() {
+        return Err("ray arrays must have the same length".into());
     }
-    let mut rays = Vec::with_capacity(rk.len());
-    for ((&k, c), dv) in rk.iter().zip(rc).zip(rd) {
+    let mut rays = Vec::with_capacity(ray_k.len());
+    for ((&k, c), dv) in ray_k.iter().zip(rc).zip(rd) {
         if k < 0 || k as usize >= m {
-            return Err(PyValueError::new_err("ray index out of range"));
+            return Err("ray index out of range".into());
         }
         rays.push((k as usize, c, Matrix3::identity() - dv * dv.transpose()));
     }
     let gap = Gap {
-        a: vec3(&a.as_array())?,
+        a: vec3(a)?,
         b,
-        links,
+        links: links.to_vec(),
         path,
         rays,
         s_link: 1.0 / (0.01 * scale_ref),
         s_ray: 1.0 / (0.005 * scale_ref),
         s_path: 1.0 / (0.3 * scale_ref),
     };
-    let out = py.detach(|| gap.solve(x0));
-    let flat: Vec<f64> = out.iter().flat_map(|v| [v[0], v[1], v[2]]).collect();
-    Ok(Array2::from_shape_vec((m, 3), flat)
-        .unwrap()
-        .into_pyarray(py))
+    let out = gap.solve(x0);
+    Ok(out.iter().flat_map(|v| [v[0], v[1], v[2]]).collect())
 }
 
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(solve_gap, m)?)?;
-    Ok(())
+#[cfg(feature = "python")]
+pub(crate) mod py {
+    use numpy::ndarray::Array2;
+    use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+    use pyo3::prelude::*;
+
+    use crate::pyarr::{err, nd, std};
+
+    /// See `super::solve_gap`.
+    #[pyfunction]
+    #[pyo3(signature = (a, b, links, path, x0, ray_k, ray_c, ray_d, scale_ref))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_gap<'py>(
+        py: Python<'py>,
+        a: PyReadonlyArray1<f64>,
+        b: Option<PyReadonlyArray1<f64>>,
+        links: PyReadonlyArray1<f64>,
+        path: PyReadonlyArray2<f64>,
+        x0: PyReadonlyArray2<f64>,
+        ray_k: PyReadonlyArray1<i64>,
+        ray_c: PyReadonlyArray2<f64>,
+        ray_d: PyReadonlyArray2<f64>,
+        scale_ref: f64,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let (a, links, path, x0) = (std(&a), std(&links), std(&path), std(&x0));
+        let b = b.as_ref().map(std);
+        let (ray_k, ray_c, ray_d) = (std(&ray_k), std(&ray_c), std(&ray_d));
+        let m = path.shape()[0];
+        let (a, b, links) = (nd(&a).data, b.as_ref().map(|v| nd(v).data), nd(&links).data);
+        let (path, x0, ray_k, ray_c, ray_d) =
+            (nd(&path), nd(&x0), nd(&ray_k).data, nd(&ray_c), nd(&ray_d));
+        let flat = py
+            .detach(|| super::solve_gap(a, b, links, path, x0, ray_k, ray_c, ray_d, scale_ref))
+            .map_err(err)?;
+        Ok(Array2::from_shape_vec((m, 3), flat)
+            .unwrap()
+            .into_pyarray(py))
+    }
+
+    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(solve_gap, m)?)?;
+        Ok(())
+    }
 }

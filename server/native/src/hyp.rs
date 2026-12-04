@@ -6,13 +6,10 @@
 //! results agree with the Python to the solvers' tolerances, not bit for bit.
 
 use nalgebra::{Matrix3, SymmetricEigen, Vector3};
-use numpy::ndarray::Array2;
-use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
-};
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
+
+use crate::Nd;
 
 const INLIER_PX: f64 = 3.0;
 const MAX_HYPS: usize = 5;
@@ -110,30 +107,26 @@ impl Cam {
     }
 }
 
-fn cams_from(
-    r: &PyReadonlyArray3<f64>,
-    t: &PyReadonlyArray2<f64>,
-    k: &PyReadonlyArray2<f64>,
-) -> PyResult<Vec<Cam>> {
-    let (r, t, k) = (r.as_array(), t.as_array(), k.as_array());
-    let n = r.shape()[0];
-    if r.shape()[1..] != [3, 3] || t.shape() != [n, 3] || k.shape() != [n, 5] {
-        return Err(PyValueError::new_err(
-            "cameras: R (S,3,3), t (S,3), K (S,5: f, cx, cy, k1, k2)",
-        ));
+/// Cameras from R (S,3,3), t (S,3), K (S,5: f, cx, cy, k1, k2).
+fn cams_from(r: &Nd<f64>, t: &Nd<f64>, k: &Nd<f64>) -> Result<Vec<Cam>, String> {
+    let n = r.shape.first().copied().unwrap_or(0);
+    if r.shape != [n, 3, 3] || t.shape != [n, 3] || k.shape != [n, 5] {
+        return Err("cameras: R (S,3,3), t (S,3), K (S,5: f, cx, cy, k1, k2)".into());
     }
+    let (r, t, k) = (r.data, t.data, k.data);
     Ok((0..n)
         .map(|s| {
-            let rm = Matrix3::from_fn(|i, j| r[[s, i, j]]);
-            let tv = Vector3::new(t[[s, 0]], t[[s, 1]], t[[s, 2]]);
+            let rm = Matrix3::from_fn(|i, j| r[9 * s + 3 * i + j]);
+            let tv = Vector3::new(t[3 * s], t[3 * s + 1], t[3 * s + 2]);
+            let kk = &k[5 * s..5 * s + 5];
             Cam {
                 r: rm,
                 t: tv,
-                f: k[[s, 0]],
-                cx: k[[s, 1]],
-                cy: k[[s, 2]],
-                k1: k[[s, 3]],
-                k2: k[[s, 4]],
+                f: kk[0],
+                cx: kk[1],
+                cy: kk[2],
+                k1: kk[3],
+                k2: kk[4],
                 c: -(rm.transpose() * tv),
             }
         })
@@ -433,13 +426,16 @@ fn led_hypotheses(mut entries: Vec<Entry>, cams: &[Cam], merge: f64) -> Vec<Hyp>
     uniq
 }
 
-type HypArrays<'py> = (
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray2<f64>>,
-    Bound<'py, PyArray2<f64>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-);
+/// build_hypotheses' results, per hypothesis (grouped by LED in increasing order, best
+/// first): LED, X (H*3), stats (H*6: err_px, angle_deg, sigma, score, nerr, diffuse), and
+/// its inlier entries as offsets (H+1) into a flat array of entry indices.
+pub struct HypOut {
+    pub led: Vec<i64>,
+    pub x: Vec<f64>,
+    pub stats: Vec<f64>,
+    pub off: Vec<i64>,
+    pub idx: Vec<i64>,
+}
 
 /// build_hypotheses for all LEDs.
 ///
@@ -447,92 +443,75 @@ type HypArrays<'py> = (
 /// Python builds them (by segment in camera order, then candidate order): LED, segment index,
 /// pixel (E,2), score, sigma_px (already >= 1), diffuse (0/1). Entries of LEDs outside
 /// 0..n_leds are ignored.
-///
-/// Returns, per hypothesis (grouped by LED in increasing order, best first): LED, X (H,3),
-/// stats (H,6: err_px, angle_deg, sigma, score, nerr, diffuse), and its inlier entries as
-/// offsets (H+1) into a flat array of entry indices (segments in inlier order).
-#[pyfunction]
-#[pyo3(signature = (cam_r, cam_t, cam_k, e_led, e_seg, e_xy, e_score, e_sigma, e_diffuse, n_leds, merge))]
 #[allow(clippy::too_many_arguments)]
-fn build_hypotheses<'py>(
-    py: Python<'py>,
-    cam_r: PyReadonlyArray3<f64>,
-    cam_t: PyReadonlyArray2<f64>,
-    cam_k: PyReadonlyArray2<f64>,
-    e_led: PyReadonlyArray1<i64>,
-    e_seg: PyReadonlyArray1<i64>,
-    e_xy: PyReadonlyArray2<f64>,
-    e_score: PyReadonlyArray1<f64>,
-    e_sigma: PyReadonlyArray1<f64>,
-    e_diffuse: PyReadonlyArray1<u8>,
+pub fn build_hypotheses(
+    cam_r: Nd<f64>,
+    cam_t: Nd<f64>,
+    cam_k: Nd<f64>,
+    led: &[i64],
+    seg: &[i64],
+    xy: Nd<f64>,
+    score: &[f64],
+    sigma: &[f64],
+    diffuse: &[u8],
     n_leds: i64,
     merge: f64,
-) -> PyResult<HypArrays<'py>> {
+) -> Result<HypOut, String> {
     let cams = cams_from(&cam_r, &cam_t, &cam_k)?;
-    let (led, seg, xy) = (e_led.as_array(), e_seg.as_array(), e_xy.as_array());
-    let (score, sigma, diffuse) = (e_score.as_array(), e_sigma.as_array(), e_diffuse.as_array());
     let m = led.len();
     if seg.len() != m
-        || xy.shape() != [m, 2]
+        || xy.shape != [m, 2]
         || score.len() != m
         || sigma.len() != m
         || diffuse.len() != m
     {
-        return Err(PyValueError::new_err(
-            "entry arrays must have the same length",
-        ));
+        return Err("entry arrays must have the same length".into());
     }
+    let xy = xy.data;
     let n = n_leds.max(0) as usize;
     let mut per_led: Vec<Vec<Entry>> = vec![Vec::new(); n];
     for k in 0..m {
         let (l, s) = (led[k], seg[k]);
         if s < 0 || s as usize >= cams.len() {
-            return Err(PyValueError::new_err("segment index out of range"));
+            return Err("segment index out of range".into());
         }
         if l >= 0 && (l as usize) < n {
             per_led[l as usize].push(Entry {
                 idx: k,
                 seg: s as usize,
-                u: xy[[k, 0]],
-                v: xy[[k, 1]],
+                u: xy[2 * k],
+                v: xy[2 * k + 1],
                 score: score[k],
                 sg: sigma[k],
                 diffuse: diffuse[k] != 0,
             });
         }
     }
-    let results: Vec<Vec<Hyp>> = py.detach(|| {
-        per_led
-            .into_par_iter()
-            .map(|e| led_hypotheses(e, &cams, merge))
-            .collect()
-    });
+    // Each LED on its own: the same results in parallel or not.
+    #[cfg(feature = "parallel")]
+    let leds = per_led.into_par_iter();
+    #[cfg(not(feature = "parallel"))]
+    let leds = per_led.into_iter();
+    let results: Vec<Vec<Hyp>> = leds.map(|e| led_hypotheses(e, &cams, merge)).collect();
     let total: usize = results.iter().map(|r| r.len()).sum();
-    let mut h_led = Vec::with_capacity(total);
-    let mut h_x = Vec::with_capacity(3 * total);
-    let mut h_stats = Vec::with_capacity(6 * total);
-    let mut off = vec![0i64];
-    let mut idx = Vec::new();
+    let mut out = HypOut {
+        led: Vec::with_capacity(total),
+        x: Vec::with_capacity(3 * total),
+        stats: Vec::with_capacity(6 * total),
+        off: vec![0i64],
+        idx: Vec::new(),
+    };
     for (l, hs) in results.iter().enumerate() {
         for h in hs {
-            h_led.push(l as i64);
-            h_x.extend_from_slice(&[h.x[0], h.x[1], h.x[2]]);
-            h_stats.extend_from_slice(&[h.err_px, h.angle, h.sigma, h.score, h.nerr, h.diffuse]);
-            idx.extend(h.inl.iter().map(|e| e.idx as i64));
-            off.push(idx.len() as i64);
+            out.led.push(l as i64);
+            out.x.extend_from_slice(&[h.x[0], h.x[1], h.x[2]]);
+            out.stats
+                .extend_from_slice(&[h.err_px, h.angle, h.sigma, h.score, h.nerr, h.diffuse]);
+            out.idx.extend(h.inl.iter().map(|e| e.idx as i64));
+            out.off.push(out.idx.len() as i64);
         }
     }
-    Ok((
-        h_led.into_pyarray(py),
-        Array2::from_shape_vec((total, 3), h_x)
-            .unwrap()
-            .into_pyarray(py),
-        Array2::from_shape_vec((total, 6), h_stats)
-            .unwrap()
-            .into_pyarray(py),
-        off.into_pyarray(py),
-        idx.into_pyarray(py),
-    ))
+    Ok(out)
 }
 
 // ---- fill.refine_points ------------------------------------------------------------------
@@ -687,86 +666,165 @@ fn refine_points_lm(pr: &PointsProblem, mut p: Vec<Vector3<f64>>) -> Vec<Vector3
 
 /// fill.refine_points: points (L,3) in increasing LED order; observations (point index,
 /// camera index, pixel (M,2)); links from point k to k+1 with their allowed length; hinge
-/// residual max(0, length - allowed) * scale. Cameras fixed. Returns the refined points.
-#[pyfunction]
-#[pyo3(signature = (cam_r, cam_t, cam_k, p0, obs_k, obs_cam, obs_uv, link_k, allowed, scale))]
+/// residual max(0, length - allowed) * scale. Cameras fixed. Returns the refined points,
+/// flattened.
 #[allow(clippy::too_many_arguments)]
-fn refine_points<'py>(
-    py: Python<'py>,
-    cam_r: PyReadonlyArray3<f64>,
-    cam_t: PyReadonlyArray2<f64>,
-    cam_k: PyReadonlyArray2<f64>,
-    p0: PyReadonlyArray2<f64>,
-    obs_k: PyReadonlyArray1<i64>,
-    obs_cam: PyReadonlyArray1<i64>,
-    obs_uv: PyReadonlyArray2<f64>,
-    link_k: PyReadonlyArray1<i64>,
-    allowed: PyReadonlyArray1<f64>,
+pub fn refine_points(
+    cam_r: Nd<f64>,
+    cam_t: Nd<f64>,
+    cam_k: Nd<f64>,
+    p0: Nd<f64>,
+    obs_k: &[i64],
+    obs_cam: &[i64],
+    obs_uv: Nd<f64>,
+    link_k: &[i64],
+    allowed: &[f64],
     scale: f64,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
+) -> Result<Vec<f64>, String> {
     let cams = cams_from(&cam_r, &cam_t, &cam_k)?;
-    let p0 = p0.as_array();
-    let n = p0.shape()[0];
-    if p0.shape() != [n, 3] {
-        return Err(PyValueError::new_err("p0 must be (L,3)"));
+    let n = p0.rows(3, "p0")?;
+    let m = obs_k.len();
+    if obs_cam.len() != m || obs_uv.shape != [m, 2] {
+        return Err("observation arrays must have the same length".into());
     }
-    let (ok, oc, ouv) = (obs_k.as_array(), obs_cam.as_array(), obs_uv.as_array());
-    let m = ok.len();
-    if oc.len() != m || ouv.shape() != [m, 2] {
-        return Err(PyValueError::new_err(
-            "observation arrays must have the same length",
-        ));
-    }
+    let ouv = obs_uv.data;
     let mut ks = Vec::with_capacity(m);
     let mut obs = Vec::with_capacity(m);
     for i in 0..m {
-        if ok[i] < 0 || ok[i] as usize >= n || oc[i] < 0 || oc[i] as usize >= cams.len() {
-            return Err(PyValueError::new_err("observation index out of range"));
+        let (k, c) = (obs_k[i], obs_cam[i]);
+        if k < 0 || k as usize >= n || c < 0 || c as usize >= cams.len() {
+            return Err("observation index out of range".into());
         }
-        ks.push(ok[i] as usize);
+        ks.push(k as usize);
         obs.push(Ob {
-            cam: oc[i] as usize,
-            u: ouv[[i, 0]],
-            v: ouv[[i, 1]],
+            cam: c as usize,
+            u: ouv[2 * i],
+            v: ouv[2 * i + 1],
             w: 1.0,
         });
     }
-    let (lk, al) = (link_k.as_array(), allowed.as_array());
-    if al.len() != lk.len() {
-        return Err(PyValueError::new_err(
-            "link arrays must have the same length",
-        ));
+    if allowed.len() != link_k.len() {
+        return Err("link arrays must have the same length".into());
     }
-    let mut links = Vec::with_capacity(lk.len());
-    for &k in lk.iter() {
+    let mut links = Vec::with_capacity(link_k.len());
+    for &k in link_k {
         if k < 0 || k as usize + 1 >= n {
-            return Err(PyValueError::new_err("link index out of range"));
+            return Err("link index out of range".into());
         }
         links.push(k as usize);
     }
-    let allowed: Vec<f64> = al.to_vec();
+    let p = p0.data;
     let start: Vec<Vector3<f64>> = (0..n)
-        .map(|k| Vector3::new(p0[[k, 0]], p0[[k, 1]], p0[[k, 2]]))
+        .map(|k| Vector3::new(p[3 * k], p[3 * k + 1], p[3 * k + 2]))
         .collect();
-    let out = py.detach(|| {
-        let pr = PointsProblem {
-            cams: &cams,
-            obs_k: &ks,
-            obs: &obs,
-            link_k: &links,
-            allowed: &allowed,
-            scale,
-        };
-        refine_points_lm(&pr, start)
-    });
-    let flat: Vec<f64> = out.iter().flat_map(|v| [v[0], v[1], v[2]]).collect();
-    Ok(Array2::from_shape_vec((n, 3), flat)
-        .unwrap()
-        .into_pyarray(py))
+    let pr = PointsProblem {
+        cams: &cams,
+        obs_k: &ks,
+        obs: &obs,
+        link_k: &links,
+        allowed,
+        scale,
+    };
+    let out = refine_points_lm(&pr, start);
+    Ok(out.iter().flat_map(|v| [v[0], v[1], v[2]]).collect())
 }
 
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(build_hypotheses, m)?)?;
-    m.add_function(wrap_pyfunction!(refine_points, m)?)?;
-    Ok(())
+#[cfg(feature = "python")]
+pub(crate) mod py {
+    use numpy::ndarray::Array2;
+    use numpy::{
+        IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    };
+    use pyo3::prelude::*;
+
+    use crate::pyarr::{err, nd, std};
+
+    type HypArrays<'py> = (
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+    );
+
+    /// See `super::build_hypotheses`. Returns (LED (H,), X (H,3), stats (H,6), offsets (H+1,),
+    /// entry indices).
+    #[pyfunction]
+    #[pyo3(signature = (cam_r, cam_t, cam_k, e_led, e_seg, e_xy, e_score, e_sigma, e_diffuse, n_leds, merge))]
+    #[allow(clippy::too_many_arguments)]
+    fn build_hypotheses<'py>(
+        py: Python<'py>,
+        cam_r: PyReadonlyArray3<f64>,
+        cam_t: PyReadonlyArray2<f64>,
+        cam_k: PyReadonlyArray2<f64>,
+        e_led: PyReadonlyArray1<i64>,
+        e_seg: PyReadonlyArray1<i64>,
+        e_xy: PyReadonlyArray2<f64>,
+        e_score: PyReadonlyArray1<f64>,
+        e_sigma: PyReadonlyArray1<f64>,
+        e_diffuse: PyReadonlyArray1<u8>,
+        n_leds: i64,
+        merge: f64,
+    ) -> PyResult<HypArrays<'py>> {
+        let (r, t, k) = (std(&cam_r), std(&cam_t), std(&cam_k));
+        let (led, seg, xy) = (std(&e_led), std(&e_seg), std(&e_xy));
+        let (score, sigma, diffuse) = (std(&e_score), std(&e_sigma), std(&e_diffuse));
+        let (r, t, k, xy) = (nd(&r), nd(&t), nd(&k), nd(&xy));
+        let (led, seg) = (nd(&led).data, nd(&seg).data);
+        let (score, sigma, diffuse) = (nd(&score).data, nd(&sigma).data, nd(&diffuse).data);
+        let out = py
+            .detach(|| {
+                super::build_hypotheses(r, t, k, led, seg, xy, score, sigma, diffuse, n_leds, merge)
+            })
+            .map_err(err)?;
+        let total = out.led.len();
+        Ok((
+            out.led.into_pyarray(py),
+            Array2::from_shape_vec((total, 3), out.x)
+                .unwrap()
+                .into_pyarray(py),
+            Array2::from_shape_vec((total, 6), out.stats)
+                .unwrap()
+                .into_pyarray(py),
+            out.off.into_pyarray(py),
+            out.idx.into_pyarray(py),
+        ))
+    }
+
+    /// See `super::refine_points`.
+    #[pyfunction]
+    #[pyo3(signature = (cam_r, cam_t, cam_k, p0, obs_k, obs_cam, obs_uv, link_k, allowed, scale))]
+    #[allow(clippy::too_many_arguments)]
+    fn refine_points<'py>(
+        py: Python<'py>,
+        cam_r: PyReadonlyArray3<f64>,
+        cam_t: PyReadonlyArray2<f64>,
+        cam_k: PyReadonlyArray2<f64>,
+        p0: PyReadonlyArray2<f64>,
+        obs_k: PyReadonlyArray1<i64>,
+        obs_cam: PyReadonlyArray1<i64>,
+        obs_uv: PyReadonlyArray2<f64>,
+        link_k: PyReadonlyArray1<i64>,
+        allowed: PyReadonlyArray1<f64>,
+        scale: f64,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let (r, t, k, p0) = (std(&cam_r), std(&cam_t), std(&cam_k), std(&p0));
+        let (ok, oc, ouv) = (std(&obs_k), std(&obs_cam), std(&obs_uv));
+        let (lk, al) = (std(&link_k), std(&allowed));
+        let n = p0.shape()[0];
+        let (r, t, k, p0, ouv) = (nd(&r), nd(&t), nd(&k), nd(&p0), nd(&ouv));
+        let (ok, oc, lk, al) = (nd(&ok).data, nd(&oc).data, nd(&lk).data, nd(&al).data);
+        let flat = py
+            .detach(|| super::refine_points(r, t, k, p0, ok, oc, ouv, lk, al, scale))
+            .map_err(err)?;
+        Ok(Array2::from_shape_vec((n, 3), flat)
+            .unwrap()
+            .into_pyarray(py))
+    }
+
+    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(build_hypotheses, m)?)?;
+        m.add_function(wrap_pyfunction!(refine_points, m)?)?;
+        Ok(())
+    }
 }

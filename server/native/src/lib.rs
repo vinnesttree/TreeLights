@@ -74,8 +74,15 @@ pub(crate) mod pyarr {
     use pyo3::PyErr;
 
     /// The array in standard (C) layout; borrow it as `Nd` with `nd`.
-    pub fn std<'a, T: Element, D: Dimension>(a: &'a PyReadonlyArray<'_, T, D>) -> CowArray<'a, T, D> {
-        a.as_array().as_standard_layout()
+    pub fn std<'a, T: Element + Clone, D: Dimension>(
+        a: &'a PyReadonlyArray<'_, T, D>,
+    ) -> CowArray<'a, T, D> {
+        let v = a.as_array();
+        if v.is_standard_layout() {
+            CowArray::from(v)
+        } else {
+            CowArray::from(v.as_standard_layout().into_owned())
+        }
     }
 
     pub fn nd<'a, T, S: Data<Elem = T>, D: Dimension>(a: &'a ArrayBase<S, D>) -> super::Nd<'a, T> {

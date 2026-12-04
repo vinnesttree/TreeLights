@@ -9,15 +9,13 @@
 //! same sets of pairs; the only difference is the order in which the shift vote sums
 //! the displacements near its peak, which can change the mean in the last bits.
 
-use numpy::ndarray::Array2;
-use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
-use pyo3::prelude::*;
+use crate::Nd;
 
 type P2 = [f64; 2];
 
 /// Tracking parameters, read from walk/tracking.py's module constants at each call.
 #[derive(Clone, Copy)]
-struct Params {
+pub struct Params {
     gate_px: f64,
     vote_gate_gyro: f64,
     vote_gate_nogyro: f64,
@@ -325,69 +323,174 @@ fn add(a: &mut [P2], s: P2) {
     }
 }
 
-struct Out {
-    rows: Vec<[f64; 7]>,
-    next_id: i64,
-    shifts: Vec<P2>,
+/// The inputs of `track`, checked by `TrackInput::new`.
+pub struct TrackInput<'a> {
+    blobs: &'a [f64], // (N, ncol) of all frames
+    ncol: usize,
+    offsets: &'a [i64],
+    t: &'a [f64],
+    h: &'a [f64], // (F, 3, 3)
+    has_h: &'a [bool],
+    prm: Params,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run(
-    py: Python<'_>,
-    blobs: &numpy::ndarray::ArrayView2<f64>,
-    offsets: &[i64],
-    t: &[f64],
-    hs: &numpy::ndarray::ArrayView3<f64>,
-    has_h: &[bool],
-    prm: Params,
-    progress: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Out> {
-    let nf = t.len();
-    let (mut pos, mut vel, mut last, mut ids): (Vec<P2>, Vec<P2>, Vec<f64>, Vec<i64>) =
-        (vec![], vec![], vec![], vec![]);
-    let (mut lpos, mut lvel, mut llast, mut lids): (Vec<P2>, Vec<P2>, Vec<f64>, Vec<i64>) =
-        (vec![], vec![], vec![], vec![]);
-    let mut next_id: i64 = 0;
-    let mut rows: Vec<[f64; 7]> = Vec::new();
-    let mut shifts = vec![[0.0, 0.0]; nf];
-    let mut shift_rate = [0.0f64, 0.0];
-    let mut lock: i64 = 0;
-    let every = (nf / 100).max(1);
-    let mut scratch = Vec::new();
-    let row = |id: i64, fi: usize, b: usize| -> [f64; 7] {
-        [
-            id as f64,
-            fi as f64,
-            blobs[[b, 0]],
-            blobs[[b, 1]],
-            blobs[[b, 2]],
-            blobs[[b, 4]],
-            blobs[[b, 5]],
-        ]
-    };
-    for fi in 0..nf {
-        if let Some(cb) = progress {
-            if fi % every == 0 {
-                cb.call1((fi as f64 / nf as f64,))?;
-            }
+impl<'a> TrackInput<'a> {
+    /// blobs (N,>=6) f64 of all frames, offsets (F+1,), t (F,), H (F,3,3), has_h (F,),
+    /// params (11 values, see walk/tracking.py).
+    pub fn new(
+        blobs: Nd<'a, f64>,
+        offsets: &'a [i64],
+        t: &'a [f64],
+        h: Nd<'a, f64>,
+        has_h: &'a [bool],
+        params: &[f64],
+    ) -> Result<Self, String> {
+        if params.len() != 11 {
+            return Err("params: 11 values expected".into());
         }
-        if fi % 64 == 0 {
-            py.check_signals()?;
+        let prm = Params {
+            gate_px: params[0],
+            vote_gate_gyro: params[1],
+            vote_gate_nogyro: params[2],
+            max_coast_s: params[3],
+            max_deviation_px: params[4],
+            lock_frames: params[5] as i64,
+            shift_alpha: params[6],
+            max_lost_s: params[7],
+            reacquire_px_per_s: params[8],
+            reacquire_max_px: params[9],
+            vel_alpha: params[10],
+        };
+        let nf = t.len();
+        if blobs.shape.len() != 2 {
+            return Err("inconsistent array shapes".into());
         }
-        let o0 = offsets[fi] as usize;
-        let o1 = offsets[fi + 1] as usize;
-        let bxy: Vec<P2> = (o0..o1).map(|k| [blobs[[k, 0]], blobs[[k, 1]]]).collect();
+        let (nb, ncol) = (blobs.shape[0], blobs.shape[1]);
+        if offsets.len() != nf + 1
+            || has_h.len() != nf
+            || h.shape != [nf, 3, 3]
+            || (nb > 0 && ncol < 6)
+        {
+            return Err("inconsistent array shapes".into());
+        }
+        if offsets[0] != 0 || offsets.windows(2).any(|w| w[1] < w[0]) || offsets[nf] as usize != nb
+        {
+            return Err("bad offsets".into());
+        }
+        Ok(TrackInput {
+            blobs: blobs.data,
+            ncol,
+            offsets,
+            t,
+            h: h.data,
+            has_h,
+            prm,
+        })
+    }
+
+    pub fn frames(&self) -> usize {
+        self.t.len()
+    }
+}
+
+/// The tracker's state between frames: `step` processes the next frame, so callers can
+/// report progress (and check for interrupts) between frames.
+pub struct Tracker {
+    fi: usize,
+    pos: Vec<P2>,
+    vel: Vec<P2>,
+    last: Vec<f64>,
+    ids: Vec<i64>,
+    lpos: Vec<P2>,
+    lvel: Vec<P2>,
+    llast: Vec<f64>,
+    lids: Vec<i64>,
+    next_id: i64,
+    rows: Vec<[f64; 7]>,
+    shifts: Vec<P2>,
+    shift_rate: P2,
+    lock: i64,
+    scratch: Vec<usize>,
+}
+
+impl Tracker {
+    pub fn new(inp: &TrackInput) -> Tracker {
+        Tracker {
+            fi: 0,
+            pos: vec![],
+            vel: vec![],
+            last: vec![],
+            ids: vec![],
+            lpos: vec![],
+            lvel: vec![],
+            llast: vec![],
+            lids: vec![],
+            next_id: 0,
+            rows: Vec::new(),
+            shifts: vec![[0.0, 0.0]; inp.frames()],
+            shift_rate: [0.0, 0.0],
+            lock: 0,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// The number of frames processed so far.
+    pub fn frame(&self) -> usize {
+        self.fi
+    }
+
+    /// Process the next frame (if any).
+    pub fn step(&mut self, inp: &TrackInput) {
+        let fi = self.fi;
+        if fi >= inp.frames() {
+            return;
+        }
+        self.fi += 1;
+        let prm = inp.prm;
+        let (t, nc) = (inp.t, inp.ncol);
+        let blob = |b: usize, c: usize| inp.blobs[b * nc + c];
+        let row = |id: i64, fi: usize, b: usize| -> [f64; 7] {
+            [
+                id as f64,
+                fi as f64,
+                blob(b, 0),
+                blob(b, 1),
+                blob(b, 2),
+                blob(b, 4),
+                blob(b, 5),
+            ]
+        };
+        let Tracker {
+            pos,
+            vel,
+            last,
+            ids,
+            lpos,
+            lvel,
+            llast,
+            lids,
+            next_id,
+            rows,
+            shifts,
+            shift_rate,
+            lock,
+            scratch,
+            ..
+        } = self;
+        let o0 = inp.offsets[fi] as usize;
+        let o1 = inp.offsets[fi + 1] as usize;
+        let bxy: Vec<P2> = (o0..o1).map(|k| [blob(k, 0), blob(k, 1)]).collect();
         let tf = t[fi];
-        let gyro = has_h[fi];
+        let gyro = inp.has_h[fi];
         let dt = if fi > 0 { tf - t[fi - 1] } else { 0.0 };
-        let hm: Vec<f64> = if gyro {
-            (0..9).map(|k| hs[[fi, k / 3, k % 3]]).collect()
+        let hm: &[f64] = if gyro {
+            &inp.h[9 * fi..9 * fi + 9]
         } else {
-            vec![]
+            &[]
         };
         let mv = |p: &[P2], v: &[P2]| -> (Vec<P2>, Vec<P2>) {
             let base = if gyro && !p.is_empty() {
-                apply_h(&hm, p)
+                apply_h(hm, p)
             } else {
                 p.to_vec()
             };
@@ -398,8 +501,8 @@ fn run(
                 .collect();
             (base, pred)
         };
-        let (mut base, mut pred) = mv(&pos, &vel);
-        let (mut lbase, mut lpred) = mv(&lpos, &lvel);
+        let (mut base, mut pred) = mv(pos, vel);
+        let (mut lbase, mut lpred) = mv(lpos, lvel);
         let grid = if bxy.is_empty() {
             None
         } else {
@@ -414,13 +517,13 @@ fn run(
             add(&mut base, expected);
             add(&mut lpred, expected);
             add(&mut lbase, expected);
-            let locked = gyro && lock >= prm.lock_frames;
+            let locked = gyro && *lock >= prm.lock_frames;
             let gate = if locked {
                 prm.vote_gate_gyro
             } else {
                 prm.vote_gate_nogyro
             };
-            let (s, mut votes) = vote_shift(&pred, &bxy, grid.as_ref(), gate, &mut scratch);
+            let (s, mut votes) = vote_shift(&pred, &bxy, grid.as_ref(), gate, scratch);
             if locked
                 && s[0].hypot(s[1]) > prm.max_deviation_px + 0.3 * expected[0].hypot(expected[1])
             {
@@ -433,7 +536,7 @@ fn run(
                 add(&mut lbase, s);
                 if dt > 0.0 {
                     let rate = [(expected[0] + s[0]) / dt, (expected[1] + s[1]) / dt];
-                    shift_rate = if lock == 0 {
+                    *shift_rate = if *lock == 0 {
                         rate
                     } else {
                         [
@@ -442,15 +545,15 @@ fn run(
                         ]
                     };
                 }
-                lock += 1;
+                *lock += 1;
                 shifts[fi] = [expected[0] + s[0], expected[1] + s[1]];
             } else {
-                lock = 0;
+                *lock = 0;
                 shifts[fi] = [expected[0] + 0.0, expected[1] + 0.0];
             }
         }
         let gates = vec![prm.gate_px; pred.len()];
-        let (mt, mb) = greedy_match(&pred, &bxy, &gates, &mut scratch);
+        let (mt, mb) = greedy_match(&pred, &bxy, &gates, scratch);
         let va = prm.vel_alpha;
         for i in 0..pred.len() {
             if mt[i] >= 0 {
@@ -468,7 +571,7 @@ fn run(
                 pos[i] = pred[i];
             }
         }
-        lpos = lpred;
+        *lpos = lpred;
         // Unmatched blobs: re-acquire lost tracks before starting new ones.
         let mut free: Vec<usize> = (0..bxy.len()).filter(|&j| mb[j] < 0).collect();
         if !free.is_empty() && !lpos.is_empty() {
@@ -479,7 +582,7 @@ fn run(
                 })
                 .collect();
             let fxy: Vec<P2> = free.iter().map(|&j| bxy[j]).collect();
-            let (lt, _lb) = greedy_match(&lpos, &fxy, &gate, &mut scratch);
+            let (lt, _lb) = greedy_match(lpos, &fxy, &gate, scratch);
             let back: Vec<usize> = (0..lpos.len()).filter(|&i| lt[i] >= 0).collect();
             if !back.is_empty() {
                 let mut taken = vec![false; bxy.len()];
@@ -495,7 +598,7 @@ fn run(
                     rows.push(row(lids[i], fi, o0 + free[lt[i] as usize]));
                 }
                 let keep: Vec<bool> = lt.iter().map(|&v| v < 0).collect();
-                retain4(&keep, &mut lpos, &mut lvel, &mut llast, &mut lids);
+                retain4(&keep, lpos, lvel, llast, lids);
                 free.retain(|&f| !taken[f]);
             }
         }
@@ -511,24 +614,29 @@ fn run(
                 }
             }
             let keep: Vec<bool> = stale.iter().map(|&s| !s).collect();
-            retain4(&keep, &mut pos, &mut vel, &mut last, &mut ids);
+            retain4(&keep, pos, vel, last, ids);
         }
         let alive: Vec<bool> = llast.iter().map(|&l| (tf - l) <= prm.max_lost_s).collect();
-        retain4(&alive, &mut lpos, &mut lvel, &mut llast, &mut lids);
+        retain4(&alive, lpos, lvel, llast, lids);
         for &j in &free {
             pos.push(bxy[j]);
             vel.push([0.0, 0.0]);
             last.push(tf);
-            ids.push(next_id);
-            rows.push(row(next_id, fi, o0 + j));
-            next_id += 1;
+            ids.push(*next_id);
+            rows.push(row(*next_id, fi, o0 + j));
+            *next_id += 1;
         }
     }
-    Ok(Out {
-        rows,
-        next_id,
-        shifts,
-    })
+
+    /// (rows (M*7: id, frame, x, y, flux, sharpness, saturated), number of tracks,
+    /// shifts (F*2)).
+    pub fn finish(self) -> (Vec<f64>, i64, Vec<f64>) {
+        (
+            self.rows.into_iter().flatten().collect(),
+            self.next_id,
+            self.shifts.into_iter().flatten().collect(),
+        )
+    }
 }
 
 fn retain4(keep: &[bool], a: &mut Vec<P2>, b: &mut Vec<P2>, c: &mut Vec<f64>, d: &mut Vec<i64>) {
@@ -554,72 +662,69 @@ fn retain4(keep: &[bool], a: &mut Vec<P2>, b: &mut Vec<P2>, c: &mut Vec<f64>, d:
     });
 }
 
-/// track(blobs (N,>=6) f64 of all frames, offsets (F+1,) i64, t (F,) f64, H (F,3,3) f64,
-///       has_h (F,) bool, params (11 floats, see walk/tracking.py), progress callable or None)
-///   -> (rows (M,7) f64, n_tracks, shifts (F,2) f64)
-#[pyfunction]
-#[pyo3(signature = (blobs, offsets, t, h, has_h, params, progress=None))]
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn track<'py>(
-    py: Python<'py>,
-    blobs: PyReadonlyArray2<'py, f64>,
-    offsets: PyReadonlyArray1<'py, i64>,
-    t: PyReadonlyArray1<'py, f64>,
-    h: PyReadonlyArray3<'py, f64>,
-    has_h: PyReadonlyArray1<'py, bool>,
-    params: Vec<f64>,
-    progress: Option<Bound<'py, PyAny>>,
-) -> PyResult<(Bound<'py, PyArray2<f64>>, i64, Bound<'py, PyArray2<f64>>)> {
-    if params.len() != 11 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "params: 11 values expected",
-        ));
-    }
-    let prm = Params {
-        gate_px: params[0],
-        vote_gate_gyro: params[1],
-        vote_gate_nogyro: params[2],
-        max_coast_s: params[3],
-        max_deviation_px: params[4],
-        lock_frames: params[5] as i64,
-        shift_alpha: params[6],
-        max_lost_s: params[7],
-        reacquire_px_per_s: params[8],
-        reacquire_max_px: params[9],
-        vel_alpha: params[10],
-    };
-    let b = blobs.as_array();
-    let off = offsets.as_slice()?;
-    let tt = t.as_slice()?;
-    let hh = h.as_array();
-    let hf = has_h.as_slice()?;
-    let nf = tt.len();
-    if off.len() != nf + 1
-        || hf.len() != nf
-        || hh.shape() != [nf, 3, 3]
-        || (b.nrows() > 0 && b.ncols() < 6)
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "inconsistent array shapes",
-        ));
-    }
-    if off[0] != 0 || off.windows(2).any(|w| w[1] < w[0]) || off[nf] as usize != b.nrows() {
-        return Err(pyo3::exceptions::PyValueError::new_err("bad offsets"));
-    }
-    let out = run(py, &b, off, tt, &hh, hf, prm, progress.as_ref())?;
-    let m = out.rows.len();
-    let rows =
-        Array2::from_shape_vec((m, 7), out.rows.into_iter().flatten().collect()).expect("shape");
-    let sh =
-        Array2::from_shape_vec((nf, 2), out.shifts.into_iter().flatten().collect()).expect("shape");
-    Ok((
-        PyArray2::from_owned_array(py, rows),
-        out.next_id,
-        PyArray2::from_owned_array(py, sh),
-    ))
-}
+#[cfg(feature = "python")]
+pub(crate) mod py {
+    use numpy::ndarray::Array2;
+    use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
+    use pyo3::prelude::*;
 
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(track, m)?)?;
-    Ok(())
+    use super::{TrackInput, Tracker};
+    use crate::pyarr::{err, nd, std};
+
+    /// track(blobs (N,>=6) f64 of all frames, offsets (F+1,) i64, t (F,) f64, H (F,3,3) f64,
+    ///       has_h (F,) bool, params (11 floats, see walk/tracking.py), progress callable or None)
+    ///   -> (rows (M,7) f64, n_tracks, shifts (F,2) f64)
+    #[pyfunction]
+    #[pyo3(signature = (blobs, offsets, t, h, has_h, params, progress=None))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn track<'py>(
+        py: Python<'py>,
+        blobs: PyReadonlyArray2<'py, f64>,
+        offsets: PyReadonlyArray1<'py, i64>,
+        t: PyReadonlyArray1<'py, f64>,
+        h: PyReadonlyArray3<'py, f64>,
+        has_h: PyReadonlyArray1<'py, bool>,
+        params: Vec<f64>,
+        progress: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, i64, Bound<'py, PyArray2<f64>>)> {
+        let (b, off, tt, hh, hf) = (std(&blobs), std(&offsets), std(&t), std(&h), std(&has_h));
+        let inp = TrackInput::new(
+            nd(&b),
+            nd(&off).data,
+            nd(&tt).data,
+            nd(&hh),
+            nd(&hf).data,
+            &params,
+        )
+        .map_err(err)?;
+        let nf = inp.frames();
+        let every = (nf / 100).max(1);
+        let mut tr = Tracker::new(&inp);
+        while tr.frame() < nf {
+            let fi = tr.frame();
+            if let Some(cb) = &progress {
+                if fi % every == 0 {
+                    cb.call1((fi as f64 / nf as f64,))?;
+                }
+            }
+            if fi % 64 == 0 {
+                py.check_signals()?;
+            }
+            tr.step(&inp);
+        }
+        let (rows, n_tracks, shifts) = tr.finish();
+        let m = rows.len() / 7;
+        let rows = Array2::from_shape_vec((m, 7), rows).expect("shape");
+        let sh = Array2::from_shape_vec((nf, 2), shifts).expect("shape");
+        Ok((
+            PyArray2::from_owned_array(py, rows),
+            n_tracks,
+            PyArray2::from_owned_array(py, sh),
+        ))
+    }
+
+    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(track, m)?)?;
+        Ok(())
+    }
 }

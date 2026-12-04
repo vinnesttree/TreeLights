@@ -14,9 +14,8 @@
 //! least_squares(loss="cauchy") finds.
 
 use nalgebra::{DMatrix, DVector, Matrix3, Vector3};
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
+
+use crate::Nd;
 
 const FTOL: f64 = 1e-8;
 const XTOL: f64 = 1e-8;
@@ -510,186 +509,240 @@ fn minimise(pb: &Problem, x0: Vec<f64>, max_nfev: usize) -> Vec<f64> {
     x
 }
 
-/// Minimise the bundle-adjustment cost of sfm.bundle_adjust from x0; returns the solution.
+/// The inputs of the bundle-adjustment problem other than the parameter vector.
 ///
 /// obs_s/obs_p: segment and point of each observation; obs_uv (m, 2): observed pixels;
-/// size/cx/cy per segment; free_idx per segment (-1 for the fixed one); r_fix/t_fix: the
-/// fixed segment's pose; scale_ref: segment whose distance to the fixed one is held at
+/// size/cx/cy per segment; free_idx per segment (-1 for the fixed one); r_fix (3, 3)/t_fix:
+/// the fixed segment's pose; scale_ref: segment whose distance to the fixed one is held at
 /// scale0 (-1: none).
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (x0, obs_s, obs_p, obs_uv, size, cx, cy, free_idx, r_fix, t_fix, npts, fix_f0, logf0, focal_prior, scale_ref, scale0, max_nfev, f_scale))]
-fn ba_minimize<'py>(
-    py: Python<'py>,
-    x0: PyReadonlyArray1<'py, f64>,
-    obs_s: PyReadonlyArray1<'py, i64>,
-    obs_p: PyReadonlyArray1<'py, i64>,
-    obs_uv: PyReadonlyArray2<'py, f64>,
-    size: PyReadonlyArray1<'py, f64>,
-    cx: PyReadonlyArray1<'py, f64>,
-    cy: PyReadonlyArray1<'py, f64>,
-    free_idx: PyReadonlyArray1<'py, i64>,
-    r_fix: PyReadonlyArray2<'py, f64>,
-    t_fix: PyReadonlyArray1<'py, f64>,
-    npts: usize,
-    fix_f0: bool,
-    logf0: f64,
-    focal_prior: f64,
-    scale_ref: i64,
-    scale0: f64,
-    max_nfev: usize,
-    f_scale: f64,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let x0v = x0.as_slice()?.to_vec();
-    let obs_s: Vec<usize> = obs_s.as_slice()?.iter().map(|&v| v as usize).collect();
-    let obs_p: Vec<usize> = obs_p.as_slice()?.iter().map(|&v| v as usize).collect();
-    let uv = obs_uv.as_slice()?;
-    let free_idx = free_idx.as_slice()?.to_vec();
+pub struct BaInput<'a> {
+    pub obs_s: &'a [i64],
+    pub obs_p: &'a [i64],
+    pub obs_uv: Nd<'a, f64>,
+    pub size: &'a [f64],
+    pub cx: &'a [f64],
+    pub cy: &'a [f64],
+    pub free_idx: &'a [i64],
+    pub r_fix: Nd<'a, f64>,
+    pub t_fix: &'a [f64],
+    pub npts: usize,
+    pub fix_f0: bool,
+    pub logf0: f64,
+    pub focal_prior: f64,
+    pub scale_ref: i64,
+    pub scale0: f64,
+}
+
+/// The problem for `inp` with parameter vectors of length `nx`, after checking the inputs.
+fn problem<'a>(inp: &BaInput<'a>, nx: usize, f_scale: f64) -> Result<Problem<'a>, String> {
+    let obs_s: Vec<usize> = inp.obs_s.iter().map(|&v| v as usize).collect();
+    let obs_p: Vec<usize> = inp.obs_p.iter().map(|&v| v as usize).collect();
+    let free_idx = inp.free_idx.to_vec();
     let nseg = free_idx.len();
     let nfree = free_idx.iter().filter(|&&v| v >= 0).count();
-    let rf = r_fix.as_array();
-    let tf = t_fix.as_slice()?;
-    let size = size.as_slice()?;
-    let cx = cx.as_slice()?;
-    let cy = cy.as_slice()?;
+    let npts = inp.npts;
     let o_fd = 3;
     let o_pose = o_fd + nseg;
     let o_pts = o_pose + 6 * nfree;
-    if x0v.len() != o_pts + 3 * npts || uv.len() != 2 * obs_s.len() || obs_p.len() != obs_s.len() {
-        return Err(PyValueError::new_err(
-            "inconsistent bundle-adjustment inputs",
-        ));
-    }
-    if size.len() != nseg
-        || cx.len() != nseg
-        || cy.len() != nseg
-        || rf.shape() != [3, 3]
-        || tf.len() != 3
+    let uv = inp.obs_uv.data;
+    if nx != o_pts + 3 * npts
+        || inp.obs_uv.shape.len() != 2
+        || uv.len() != 2 * obs_s.len()
+        || obs_p.len() != obs_s.len()
     {
-        return Err(PyValueError::new_err("inconsistent per-segment inputs"));
+        return Err("inconsistent bundle-adjustment inputs".into());
+    }
+    if inp.size.len() != nseg
+        || inp.cx.len() != nseg
+        || inp.cy.len() != nseg
+        || inp.r_fix.shape != [3, 3]
+        || inp.t_fix.len() != 3
+    {
+        return Err("inconsistent per-segment inputs".into());
     }
     if obs_s.iter().any(|&s| s >= nseg) || obs_p.iter().any(|&p| p >= npts) {
-        return Err(PyValueError::new_err("observation index out of range"));
+        return Err("observation index out of range".into());
+    }
+    if free_idx.iter().any(|&f| f >= nfree as i64) {
+        return Err("free_idx out of range".into());
     }
     let mut by_point = vec![Vec::new(); npts];
     for (i, &p) in obs_p.iter().enumerate() {
         by_point[p].push(i);
     }
-    let scale_ref = if scale_ref >= 0 {
-        Some(scale_ref as usize)
+    let scale_ref = if inp.scale_ref >= 0 {
+        Some(inp.scale_ref as usize)
     } else {
         None
     };
     if scale_ref.is_some_and(|s| s >= nseg) {
-        return Err(PyValueError::new_err("scale_ref out of range"));
+        return Err("scale_ref out of range".into());
     }
-    let pb = Problem {
+    let (rf, tf) = (inp.r_fix.data, inp.t_fix);
+    Ok(Problem {
         obs_s,
         obs_p,
         obs_uv: uv,
-        size,
-        cx,
-        cy,
+        size: inp.size,
+        cx: inp.cx,
+        cy: inp.cy,
         free_idx,
-        r_fix: Matrix3::from_fn(|i, j| rf[[i, j]]),
+        r_fix: Matrix3::from_fn(|i, j| rf[3 * i + j]),
         t_fix: Vector3::new(tf[0], tf[1], tf[2]),
         nseg,
         npts,
-        fix_f0,
-        logf0,
-        focal_prior,
+        fix_f0: inp.fix_f0,
+        logf0: inp.logf0,
+        focal_prior: inp.focal_prior,
         scale_ref,
-        scale0,
+        scale0: inp.scale0,
         f_scale,
         o_fd,
         o_pose,
         o_pts,
         by_point,
-    };
-    let x = py.detach(|| minimise(&pb, x0v, max_nfev));
-    Ok(PyArray1::from_vec(py, x))
+    })
 }
 
-/// Residuals and the analytic Jacobian (dense) at x, for testing the derivatives.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (x, obs_s, obs_p, obs_uv, size, cx, cy, free_idx, r_fix, t_fix, npts, fix_f0, logf0, focal_prior, scale_ref, scale0))]
-fn ba_residuals<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArray1<'py, f64>,
-    obs_s: PyReadonlyArray1<'py, i64>,
-    obs_p: PyReadonlyArray1<'py, i64>,
-    obs_uv: PyReadonlyArray2<'py, f64>,
-    size: PyReadonlyArray1<'py, f64>,
-    cx: PyReadonlyArray1<'py, f64>,
-    cy: PyReadonlyArray1<'py, f64>,
-    free_idx: PyReadonlyArray1<'py, i64>,
-    r_fix: PyReadonlyArray2<'py, f64>,
-    t_fix: PyReadonlyArray1<'py, f64>,
-    npts: usize,
-    fix_f0: bool,
-    logf0: f64,
-    focal_prior: f64,
-    scale_ref: i64,
-    scale0: f64,
-) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
-    // Gradient of the robust cost (exact) and residuals: enough to check the Jacobian
-    // against finite differences of the cost in tests.
-    let xv = x.as_slice()?.to_vec();
-    let obs_s: Vec<usize> = obs_s.as_slice()?.iter().map(|&v| v as usize).collect();
-    let obs_p: Vec<usize> = obs_p.as_slice()?.iter().map(|&v| v as usize).collect();
-    let free_idx = free_idx.as_slice()?.to_vec();
-    let nseg = free_idx.len();
-    let nfree = free_idx.iter().filter(|&&v| v >= 0).count();
-    let rf = r_fix.as_array();
-    let tf = t_fix.as_slice()?;
-    let mut by_point = vec![Vec::new(); npts];
-    for (i, &p) in obs_p.iter().enumerate() {
-        by_point[p].push(i);
-    }
-    let pb = Problem {
-        obs_s,
-        obs_p,
-        obs_uv: obs_uv.as_slice()?,
-        size: size.as_slice()?,
-        cx: cx.as_slice()?,
-        cy: cy.as_slice()?,
-        free_idx,
-        r_fix: Matrix3::from_fn(|i, j| rf[[i, j]]),
-        t_fix: Vector3::new(tf[0], tf[1], tf[2]),
-        nseg,
-        npts,
-        fix_f0,
-        logf0,
-        focal_prior,
-        scale_ref: if scale_ref >= 0 {
-            Some(scale_ref as usize)
-        } else {
-            None
-        },
-        scale0,
-        f_scale: 2.0,
-        o_fd: 3,
-        o_pose: 3 + nseg,
-        o_pts: 3 + nseg + 6 * nfree,
-        by_point,
-    };
-    let res = pb.residuals(&xv);
-    let lin = linearise(&pb, &xv, &res);
-    let mut g = vec![0.0; xv.len()];
+/// Minimise the bundle-adjustment cost of sfm.bundle_adjust from x0; returns the solution.
+pub fn ba_minimize(
+    inp: &BaInput,
+    x0: &[f64],
+    max_nfev: usize,
+    f_scale: f64,
+) -> Result<Vec<f64>, String> {
+    let pb = problem(inp, x0.len(), f_scale)?;
+    Ok(minimise(&pb, x0.to_vec(), max_nfev))
+}
+
+/// Residuals and the gradient of the robust cost (exact) at x: enough to check the
+/// Jacobian against finite differences of the cost in tests.
+pub fn ba_residuals(inp: &BaInput, x: &[f64]) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let pb = problem(inp, x.len(), 2.0)?;
+    let res = pb.residuals(x);
+    let lin = linearise(&pb, x, &res);
+    let mut g = vec![0.0; x.len()];
     for c in 0..pb.o_pts {
         g[c] = lin.gc[c];
     }
-    for p in 0..npts {
+    for p in 0..pb.npts {
         for a in 0..3 {
             g[pb.o_pts + 3 * p + a] = lin.gp[p][a];
         }
     }
-    Ok((PyArray1::from_vec(py, res), PyArray1::from_vec(py, g)))
+    Ok((res, g))
 }
 
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(ba_minimize, m)?)?;
-    m.add_function(wrap_pyfunction!(ba_residuals, m)?)?;
-    Ok(())
+#[cfg(feature = "python")]
+pub(crate) mod py {
+    use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
+    use pyo3::prelude::*;
+
+    use super::BaInput;
+    use crate::pyarr::{err, nd, std};
+
+    /// See `BaInput` for the arguments.
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (x0, obs_s, obs_p, obs_uv, size, cx, cy, free_idx, r_fix, t_fix, npts, fix_f0, logf0, focal_prior, scale_ref, scale0, max_nfev, f_scale))]
+    fn ba_minimize<'py>(
+        py: Python<'py>,
+        x0: PyReadonlyArray1<'py, f64>,
+        obs_s: PyReadonlyArray1<'py, i64>,
+        obs_p: PyReadonlyArray1<'py, i64>,
+        obs_uv: PyReadonlyArray2<'py, f64>,
+        size: PyReadonlyArray1<'py, f64>,
+        cx: PyReadonlyArray1<'py, f64>,
+        cy: PyReadonlyArray1<'py, f64>,
+        free_idx: PyReadonlyArray1<'py, i64>,
+        r_fix: PyReadonlyArray2<'py, f64>,
+        t_fix: PyReadonlyArray1<'py, f64>,
+        npts: usize,
+        fix_f0: bool,
+        logf0: f64,
+        focal_prior: f64,
+        scale_ref: i64,
+        scale0: f64,
+        max_nfev: usize,
+        f_scale: f64,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let (x0, obs_s, obs_p, obs_uv) = (std(&x0), std(&obs_s), std(&obs_p), std(&obs_uv));
+        let (size, cx, cy, free_idx) = (std(&size), std(&cx), std(&cy), std(&free_idx));
+        let (r_fix, t_fix) = (std(&r_fix), std(&t_fix));
+        let inp = BaInput {
+            obs_s: nd(&obs_s).data,
+            obs_p: nd(&obs_p).data,
+            obs_uv: nd(&obs_uv),
+            size: nd(&size).data,
+            cx: nd(&cx).data,
+            cy: nd(&cy).data,
+            free_idx: nd(&free_idx).data,
+            r_fix: nd(&r_fix),
+            t_fix: nd(&t_fix).data,
+            npts,
+            fix_f0,
+            logf0,
+            focal_prior,
+            scale_ref,
+            scale0,
+        };
+        let x0 = nd(&x0).data;
+        let x = py
+            .detach(|| super::ba_minimize(&inp, x0, max_nfev, f_scale))
+            .map_err(err)?;
+        Ok(PyArray1::from_vec(py, x))
+    }
+
+    /// Residuals and the gradient of the robust cost at x, for testing the derivatives.
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[pyo3(signature = (x, obs_s, obs_p, obs_uv, size, cx, cy, free_idx, r_fix, t_fix, npts, fix_f0, logf0, focal_prior, scale_ref, scale0))]
+    fn ba_residuals<'py>(
+        py: Python<'py>,
+        x: PyReadonlyArray1<'py, f64>,
+        obs_s: PyReadonlyArray1<'py, i64>,
+        obs_p: PyReadonlyArray1<'py, i64>,
+        obs_uv: PyReadonlyArray2<'py, f64>,
+        size: PyReadonlyArray1<'py, f64>,
+        cx: PyReadonlyArray1<'py, f64>,
+        cy: PyReadonlyArray1<'py, f64>,
+        free_idx: PyReadonlyArray1<'py, i64>,
+        r_fix: PyReadonlyArray2<'py, f64>,
+        t_fix: PyReadonlyArray1<'py, f64>,
+        npts: usize,
+        fix_f0: bool,
+        logf0: f64,
+        focal_prior: f64,
+        scale_ref: i64,
+        scale0: f64,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+        let (x, obs_s, obs_p, obs_uv) = (std(&x), std(&obs_s), std(&obs_p), std(&obs_uv));
+        let (size, cx, cy, free_idx) = (std(&size), std(&cx), std(&cy), std(&free_idx));
+        let (r_fix, t_fix) = (std(&r_fix), std(&t_fix));
+        let inp = BaInput {
+            obs_s: nd(&obs_s).data,
+            obs_p: nd(&obs_p).data,
+            obs_uv: nd(&obs_uv),
+            size: nd(&size).data,
+            cx: nd(&cx).data,
+            cy: nd(&cy).data,
+            free_idx: nd(&free_idx).data,
+            r_fix: nd(&r_fix),
+            t_fix: nd(&t_fix).data,
+            npts,
+            fix_f0,
+            logf0,
+            focal_prior,
+            scale_ref,
+            scale0,
+        };
+        let (res, g) = super::ba_residuals(&inp, nd(&x).data).map_err(err)?;
+        Ok((PyArray1::from_vec(py, res), PyArray1::from_vec(py, g)))
+    }
+
+    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(ba_minimize, m)?)?;
+        m.add_function(wrap_pyfunction!(ba_residuals, m)?)?;
+        Ok(())
+    }
 }
