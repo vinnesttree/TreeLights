@@ -175,6 +175,7 @@ class PhoneScan:
         wr = analyze(self.n, None, (self.frames, self.width, self.height), None, None, None,
                      report_video=rep_decode)
         self.result = wr
+        report("decode", 1.0, f"{sum(wr.info.get('decoded', {}).values())} LEDs identified")
         notes = [s for s in wr.notes if not s.startswith("Video frames were timed")]
         if not wr.obs:
             why = " ".join(notes) or "Is the pattern visible in the video?"
